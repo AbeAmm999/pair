@@ -44,24 +44,38 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10kb' }))
 app.use(express.static(path.join(__dirname, 'public')))
 
-// Resolve the live WhatsApp Web client revision. Baileys' bundled
-// revision can lag behind WhatsApp and produce a 405 during registration.
+// Resolve the live WhatsApp Web revision, but never make pairing
+// depend on this endpoint being available. WhatsApp can rate-limit sw.js
+// (HTTP 429); keep the last good revision for this process and otherwise
+// let Baileys use its bundled default version.
+let cachedWhatsAppWebVersion = null
 async function fetchCurrentWhatsAppWebVersion() {
-  const response = await fetch('https://web.whatsapp.com/sw.js', {
-    headers: {
-      'sec-fetch-site': 'none',
-      'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    },
-  })
-  if (!response.ok) throw new Error(`WhatsApp sw.js returned HTTP ${response.status}`)
-  const body = await response.text()
-  const markerIndex = body.indexOf('client_revision')
-  const colonIndex = markerIndex >= 0 ? body.indexOf(':', markerIndex) : -1
-  const revisionMatch = colonIndex >= 0 ? body.slice(colonIndex + 1).match(/[0-9]+/) : null
-  if (!revisionMatch?.[0]) throw new Error('Could not read client_revision from WhatsApp sw.js')
-  const revision = Number(revisionMatch[0])
-  if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error('Invalid WhatsApp Web revision')
-  return [2, 3000, revision]
+  try {
+    const response = await fetch('https://web.whatsapp.com/sw.js', {
+      headers: {
+        'sec-fetch-site': 'none',
+        'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!response.ok) throw new Error(`WhatsApp sw.js returned HTTP ${response.status}`)
+    const body = await response.text()
+    const markerIndex = body.indexOf('client_revision')
+    const colonIndex = markerIndex >= 0 ? body.indexOf(':', markerIndex) : -1
+    const revisionMatch = colonIndex >= 0 ? body.slice(colonIndex + 1).match(/[0-9]+/) : null
+    if (!revisionMatch?.[0]) throw new Error('Could not read client_revision from WhatsApp sw.js')
+    const revision = Number(revisionMatch[0])
+    if (!Number.isSafeInteger(revision) || revision <= 0) throw new Error('Invalid WhatsApp Web revision')
+    cachedWhatsAppWebVersion = [2, 3000, revision]
+    return cachedWhatsAppWebVersion
+  } catch (error) {
+    if (cachedWhatsAppWebVersion) {
+      console.warn(`WhatsApp Web version lookup failed (${error.message}); reusing cached version ${cachedWhatsAppWebVersion.join('.')}`)
+      return cachedWhatsAppWebVersion
+    }
+    console.warn(`WhatsApp Web version lookup failed (${error.message}); using Baileys bundled default version`)
+    return null
+  }
 }
 
 const activeSessions = new Map()
@@ -152,18 +166,24 @@ async function renderQrDataUrl(rawQr) {
 
 // ====================== MODE HELPERS ======================
 const isQrMode    = (mode) => mode === 'qr' || mode === 'qr-max'
-const isDmMode    = (mode) => mode === 'md' || mode === 'qr'
-const isCredsMode = (mode) => mode === 'max' || mode === 'qr-max'
+const isDmMode    = (mode) => mode === 'md' || mode === 'qr'        // sends session ID via DM
+const isCredsMode = (mode) => mode === 'max' || mode === 'qr-max'   // stores creds buffer for polling
 
 // ====================== CREDS COMPLETENESS ======================
+// Baileys produces `me.id` early but flips `registered: true` a
+// beat later. A creds.json is only safe to export when BOTH are set.
 function isCredsComplete(creds) {
   return Boolean(creds && creds.me && creds.me.id && creds.registered === true)
 }
 
 function isCredsUsable(creds) {
+  // Identity alone is enough for Baileys to connect; `registered`
+  // only guards the pair-prompt. If identity exists we can heal.
   return Boolean(creds && creds.me && creds.me.id)
 }
 
+// Read + heal creds.json. Returns parsed object or null.
+// Writes the healed copy back to disk so future restarts are clean.
 async function readAndHealCreds(credsPath, { maxWaitMs = 15000 } = {}) {
   const start = Date.now()
   let last = null
@@ -175,8 +195,11 @@ async function readAndHealCreds(credsPath, { maxWaitMs = 15000 } = {}) {
       } catch (_) { last = null }
     }
 
+    // Fully complete — done immediately
     if (isCredsComplete(last)) return last
 
+    // Identity present but flag missing — wait a bit longer in
+    // case Baileys is about to flip it on its own.
     if (isCredsUsable(last) && Date.now() - start > 4000) {
       last.registered = true
       try { fs.writeFileSync(credsPath, JSON.stringify(last, null, 2)) } catch (_) {}
@@ -186,6 +209,7 @@ async function readAndHealCreds(credsPath, { maxWaitMs = 15000 } = {}) {
     await delay(400)
   }
 
+  // Timed out — if we at least have identity, heal and return.
   if (isCredsUsable(last)) {
     last.registered = true
     try { fs.writeFileSync(credsPath, JSON.stringify(last, null, 2)) } catch (_) {}
@@ -196,12 +220,13 @@ async function readAndHealCreds(credsPath, { maxWaitMs = 15000 } = {}) {
 
 // ====================== CORE PAIRING ======================
 async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0) {
+  // mode: 'md' | 'max' | 'qr' | 'qr-max'
   const sessionDir = path.join(__dirname, 'sessions', sessionId)
   if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true })
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionDir)
-
-  // Resolve the live WhatsApp Web revision for every new socket.
+  // Resolve the live revision for every new socket rather than pinning
+  // a static revision that may already have been rejected by WhatsApp.
   let version
   try {
     version = await fetchCurrentWhatsAppWebVersion()
@@ -216,13 +241,14 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
   const userJid = phone ? `${phone}@s.whatsapp.net` : null
 
   const sock = makeWASocket({
-    version,
+    ...(version ? { version } : {}),
     logger: pino({ level: process.env.BAILEYS_LOG_LEVEL || 'info' }),
     printQRInTerminal: false,
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, pino({ level: process.env.BAILEYS_LOG_LEVEL || 'info' })),
     },
+    // Match the current upstream Baileys macOS Chrome browser profile.
     browser: ['Mac OS', 'Chrome', '14.4.1'],
     markOnlineOnConnect: false,
     defaultQueryTimeoutMs: 60000,
@@ -255,44 +281,39 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
   activeSessions.set(sessionId, session)
   pendingSessions.delete(sessionId)
 
+  // Pairing-code generation is started only after Baileys reports
+  // that its websocket is connecting. Calling requestPairingCode
+  // on a fixed timer can race socket initialization and fail.
   let pairingCodeAttempts = 0
   let pairingCodeInFlight = false
-
   const requestPairingCode = async () => {
     if (isQrMode(mode) || session.pairingRequested || session.paired ||
         state.creds.registered || pairingCodeInFlight || session.codeGenerated) return
-
     pairingCodeInFlight = true
     pairingCodeAttempts += 1
-
     try {
       await delay(2500)
-
+      // Do not ask a replaced/closed socket for a code. Its reconnect
+      // handler owns the next attempt and will create a fresh socket.
       if (activeSessions.get(sessionId) !== session || session.paired ||
           state.creds.registered || session.codeGenerated) return
-
       let code = await sock.requestPairingCode(phone)
       if (!code) throw new Error('WhatsApp returned an empty pairing code')
-
       code = code.match(/.{1,4}/g)?.join('-') || code
       session.code = code
       session.codeGenerated = true
       session.pairingRequested = true
-
       console.log(`[${sessionId}] Pairing code generated successfully`)
       sendToClients(sessionId, { code })
     } catch (err) {
       console.error(`[${sessionId}] Pairing-code attempt ${pairingCodeAttempts} failed: ${err?.message || 'unknown error'}`)
-
       const socketClosed = /connection closed|websocket.*closed/i.test(err?.message || '')
-
       if (!socketClosed && pairingCodeAttempts < 3 &&
           activeSessions.get(sessionId) === session && !session.paired) {
         pairingCodeInFlight = false
         setTimeout(requestPairingCode, 2000)
         return
       }
-
       sendToClients(sessionId, { error: 'WhatsApp could not generate a pairing code. Check the number including country code and try again.' })
     } finally {
       if (pairingCodeAttempts >= 3 || session.codeGenerated) pairingCodeInFlight = false
@@ -301,21 +322,19 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
 
   sock.ev.on('connection.update', async (update) => {
     if (activeSessions.get(sessionId) !== session) return
-
     const { connection, lastDisconnect, qr } = update
 
     if (!isQrMode(mode) && connection === 'connecting') {
       requestPairingCode()
     }
 
+    // ── QR capture for qr and qr-max ──
     if (qr && isQrMode(mode)) {
       try {
         session.qr = qr
         session.qrVersion++
         session.qrDataUrl = await renderQrDataUrl(qr)
-
         console.log(`[${sessionId}] 🎯 QR v${session.qrVersion} rendered`)
-
         sendToClients(sessionId, {
           qr: session.qrDataUrl,
           qrVersion: session.qrVersion
@@ -330,6 +349,7 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
       session.paired = true
       sendToClients(sessionId, { status: 'paired' })
 
+      // Resolve user JID for QR-based modes (scanner's account)
       if (!session.userJid && sock.authState?.creds?.me?.id) {
         session.userJid = sock.authState.creds.me.id.split(':')[0] + '@s.whatsapp.net'
         console.log(`[${sessionId}] 👤 QR user JID resolved: ${session.userJid}`)
@@ -338,15 +358,19 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
       console.log(`[${sessionId}] ⏳ Waiting for complete creds.json...`)
       const credsPath = path.join(sessionDir, 'creds.json')
 
+      // ── Wait for + heal creds ──
       const creds = await readAndHealCreds(credsPath, { maxWaitMs: 20000 })
 
       if (!creds) {
         console.error(`[${sessionId}] ❌ Creds never became usable`)
         sendToClients(sessionId, { error: 'Pairing produced incomplete creds — please retry' })
+        // Do NOT cleanup — let the session poller time out naturally
         return
       }
 
       if (!isCredsComplete(creds)) {
+        // Shouldn't happen — readAndHealCreds guarantees this — but
+        // if it does, don't ship broken creds downstream.
         console.error(`[${sessionId}] ❌ Creds still incomplete after heal`)
         sendToClients(sessionId, { error: 'Creds healing failed' })
         return
@@ -354,16 +378,19 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
 
       console.log(`[${sessionId}] ✅ Creds complete (me.id=${creds.me.id}, registered=${creds.registered})`)
 
+      // Always have a fresh on-disk copy for the DM path
       let credsBuffer = null
       try { credsBuffer = fs.readFileSync(credsPath) } catch (_) {}
 
       if (isDmMode(mode)) {
+        // ── md & qr: send session ID via DM ──
         try {
           if (!credsBuffer) throw new Error('creds.json not found')
 
           const vanguardSessionId = `VANGUARD-MD;;;${credsBuffer.toString('base64')}`
           console.log(`[${sessionId}] ✅ Session ID created (${vanguardSessionId.length} chars)`)
 
+          // For qr, also stash creds buffer for any polling consumers
           if (mode === 'qr') {
             session.credsBuffer = credsBuffer
             session.credsReady = true
@@ -397,7 +424,6 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
         } catch (err) {
           console.error(`[${sessionId}] ❌ Error: ${err.message}`)
           sendToClients(sessionId, { error: err.message })
-
           try {
             if (credsBuffer && session.userJid) {
               await sock.sendMessage(session.userJid, {
@@ -410,16 +436,12 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
           } catch (_) {}
         }
       } else if (isCredsMode(mode)) {
+        // ── max & qr-max: store creds buffer for polling, no DM ──
         try {
           if (credsBuffer) {
             session.credsBuffer = credsBuffer
             session.credsReady = true
-
-            sendToClients(sessionId, {
-              status: 'creds_ready',
-              message: 'Credentials ready for download'
-            })
-
+            sendToClients(sessionId, { status: 'creds_ready', message: 'Credentials ready for download' })
             console.log(`[${sessionId}] Creds stored in memory (healed)`)
           } else {
             sendToClients(sessionId, { error: 'creds.json not found after pairing' })
@@ -436,7 +458,6 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
     if (connection === 'close') {
       const status = lastDisconnect?.error?.output?.statusCode
       const disconnectMessage = lastDisconnect?.error?.message || 'unknown'
-
       console.error(`[${sessionId}] Socket closed: status=${status ?? 'none'} reason=${disconnectMessage}`)
 
       if (status === DisconnectReason.loggedOut) {
@@ -446,33 +467,19 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
       }
 
       if (session.paired) return
-      if (session.reconnecting) return
 
+      if (session.reconnecting) return
       if (session.reconnectAttempts < session.maxReconnects) {
         session.reconnecting = true
         session.reconnectAttempts++
-
         const waitMs = session.reconnectAttempts * 3000
-        sendToClients(sessionId, {
-          status: 'reconnecting',
-          attempt: session.reconnectAttempts
-        })
-
+        sendToClients(sessionId, { status: 'reconnecting', attempt: session.reconnectAttempts })
         await delay(waitMs)
-
-        if (activeSessions.get(sessionId) === session) {
-          activeSessions.delete(sessionId)
-        }
-
+        if (activeSessions.get(sessionId) === session) activeSessions.delete(sessionId)
         try { sock.end() } catch (_) {}
-
         startPairingSession(sessionId, phone, mode, session.reconnectAttempts).catch(err => {
           console.error(`[${sessionId}] Reconnect failed: ${err?.message || 'unknown error'}`)
-
-          sendToClients(sessionId, {
-            error: 'WhatsApp connection could not be restored. Please start a new pairing request.'
-          })
-
+          sendToClients(sessionId, { error: 'WhatsApp connection could not be restored. Please start a new pairing request.' })
           cleanupSession(sessionId)
         })
       } else {
@@ -499,18 +506,10 @@ async function startPairingSession(sessionId, phone, mode, reconnectAttempts = 0
 // MD mode
 app.post('/generate', allowGeneration, async (req, res) => {
   const phone = String(req.body?.phone || '').replace(/[^0-9]/g, '')
-
-  if (phone.length < 9 || phone.length > 15) {
-    return res.status(400).json({
-      error: 'Invalid phone number. Use 9 to 15 digits with country code.'
-    })
-  }
-
+  if (phone.length < 9 || phone.length > 15) return res.status(400).json({ error: 'Invalid phone number. Use 9 to 15 digits with country code.' })
   const sessionId = newSessionId('pair')
   pendingSessions.add(sessionId)
-
   res.json({ success: true, sessionId })
-
   startPairingSession(sessionId, phone, 'md').catch(err => {
     pendingSessions.delete(sessionId)
     sendToClients(sessionId, { error: 'Internal error' })
@@ -521,18 +520,10 @@ app.post('/generate', allowGeneration, async (req, res) => {
 // MAX mode
 app.post('/generate-max', allowGeneration, async (req, res) => {
   const phone = String(req.body?.phone || '').replace(/[^0-9]/g, '')
-
-  if (phone.length < 9 || phone.length > 15) {
-    return res.status(400).json({
-      error: 'Invalid phone number. Use 9 to 15 digits with country code.'
-    })
-  }
-
+  if (phone.length < 9 || phone.length > 15) return res.status(400).json({ error: 'Invalid phone number. Use 9 to 15 digits with country code.' })
   const sessionId = newSessionId('pairmax')
   pendingSessions.add(sessionId)
-
   res.json({ success: true, sessionId })
-
   startPairingSession(sessionId, phone, 'max').catch(err => {
     pendingSessions.delete(sessionId)
     sendToClients(sessionId, { error: 'Internal error' })
@@ -544,9 +535,7 @@ app.post('/generate-max', allowGeneration, async (req, res) => {
 app.post('/generate-qr', allowGeneration, async (req, res) => {
   const sessionId = newSessionId('pairqr')
   pendingSessions.add(sessionId)
-
   res.json({ success: true, sessionId })
-
   startPairingSession(sessionId, null, 'qr').catch(err => {
     pendingSessions.delete(sessionId)
     sendToClients(sessionId, { error: 'Internal error' })
@@ -558,9 +547,7 @@ app.post('/generate-qr', allowGeneration, async (req, res) => {
 app.post('/generate-qr-max', allowGeneration, async (req, res) => {
   const sessionId = newSessionId('pairqrmax')
   pendingSessions.add(sessionId)
-
   res.json({ success: true, sessionId })
-
   startPairingSession(sessionId, null, 'qr-max').catch(err => {
     pendingSessions.delete(sessionId)
     sendToClients(sessionId, { error: 'Internal error' })
@@ -570,25 +557,22 @@ app.post('/generate-qr-max', allowGeneration, async (req, res) => {
 
 // Pairing code polling
 app.get('/getcode/:sessionId', (req, res) => {
-  if (!validSessionId(req.params.sessionId)) {
-    return res.status(404).json({ error: 'Session not found' })
-  }
-
+  if (!validSessionId(req.params.sessionId)) return res.status(404).json({ error: 'Session not found' })
   const session = activeSessions.get(req.params.sessionId)
   if (!session) return res.status(404).json({ error: 'Session not found' })
 
-  if (session.code) return res.json({ code: session.code })
-  if (session.paired) return res.json({ status: 'already_paired' })
-
+  if (session.code) {
+    return res.json({ code: session.code })
+  }
+  if (session.paired) {
+    return res.json({ status: 'already_paired' })
+  }
   return res.status(202).json({ code: null })
 })
 
 // QR polling — accepts qr and qr-max
 app.get('/getqr/:sessionId', (req, res) => {
-  if (!validSessionId(req.params.sessionId)) {
-    return res.status(404).json({ error: 'Session not found' })
-  }
-
+  if (!validSessionId(req.params.sessionId)) return res.status(404).json({ error: 'Session not found' })
   const session = activeSessions.get(req.params.sessionId)
   if (!session) return res.status(404).json({ error: 'Session not found' })
   if (!isQrMode(session.mode)) return res.status(400).json({ error: 'Not a QR session' })
@@ -599,40 +583,37 @@ app.get('/getqr/:sessionId', (req, res) => {
       qrVersion: session.qrVersion
     })
   }
-
-  if (session.paired) return res.json({ status: 'already_paired' })
-
+  if (session.paired) {
+    return res.json({ status: 'already_paired' })
+  }
   return res.status(202).json({ qr: null })
 })
 
 // Credentials polling — accepts max and qr-max
 app.get('/getcreds/:sessionId', (req, res) => {
-  if (!validSessionId(req.params.sessionId)) {
-    return res.status(404).json({ error: 'Session not found' })
-  }
-
+  if (!validSessionId(req.params.sessionId)) return res.status(404).json({ error: 'Session not found' })
   const session = activeSessions.get(req.params.sessionId)
   if (!session) return res.status(404).json({ error: 'Session not found' })
   if (!isCredsMode(session.mode)) {
     return res.status(400).json({ error: 'Not a MAX/QR-MAX session' })
   }
 
+  // Only hand out creds once they've been validated as complete.
+  // If paired but creds not yet ready, tell the client to keep
+  // polling — never ship a partial buffer.
   if (session.credsReady && session.credsBuffer) {
     const base64Creds = session.credsBuffer.toString('base64')
     return res.json({ success: true, creds: base64Creds })
   }
-
   if (session.paired) {
     return res.status(202).json({ status: 'preparing_creds' })
   }
-
   return res.status(202).json({ status: 'generating' })
 })
 
 // ====================== CLEANUP ======================
 function cleanupSession(sessionId) {
   pendingSessions.delete(sessionId)
-
   const session = activeSessions.get(sessionId)
   if (session) {
     if (session.cleanupTimer) clearTimeout(session.cleanupTimer)
@@ -640,7 +621,6 @@ function cleanupSession(sessionId) {
     try { fs.rmSync(session.sessionDir, { recursive: true, force: true }) } catch (_) {}
     activeSessions.delete(sessionId)
   }
-
   sseClients.delete(sessionId)
 }
 
@@ -651,7 +631,6 @@ const server = app.listen(PORT, () => {
   console.log(`👑 MD: /generate | MAX: /generate-max`)
   console.log(`👑 QR: /generate-qr | QR-MAX: /generate-qr-max`)
 })
-
 process.on('SIGTERM', () => {
   server.close(() => {
     for (const sessionId of activeSessions.keys()) cleanupSession(sessionId)
